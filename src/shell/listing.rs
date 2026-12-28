@@ -1,8 +1,14 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::OsString;
+
+use windows::core::Interface;
 use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, PROPERTYKEY};
 use windows::Win32::Storage::EnhancedStorage::{
-    PKEY_Capacity, PKEY_DateCreated, PKEY_DateModified, PKEY_FreeSpace, PKEY_ItemTypeText,
-    PKEY_Size,
+    PKEY_Capacity, PKEY_DateCreated, PKEY_DateModified, PKEY_FileAttributes, PKEY_FreeSpace,
+    PKEY_ItemTypeText, PKEY_Size,
 };
+use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemServices::{
     SFGAO_CANCOPY, SFGAO_CANDELETE, SFGAO_CANMOVE, SFGAO_CANRENAME, SFGAO_FILESYSTEM, SFGAO_FOLDER,
@@ -10,9 +16,10 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    ILCombine, ILFree, IShellItem2, SHCreateItemWithParent, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN,
-    SHCONTF_INCLUDESUPERHIDDEN, SHCONTF_NONFOLDERS, SHGDNF, SHGDN_FORPARSING, SHGDN_INFOLDER,
-    SHGDN_NORMAL, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    ILCombine, ILFree, IShellFolder2, IShellItem2, SHCreateItemWithParent, SHGetDataFromIDListW,
+    SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_INCLUDESUPERHIDDEN, SHCONTF_NONFOLDERS,
+    SHGDFIL_FINDDATA, SHGDNF, SHGDN_FORPARSING, SHGDN_INFOLDER, SHGDN_NORMAL,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
 
 use super::{com_init, display_name, icons, take_pwstr, Pidl};
@@ -337,6 +344,7 @@ pub fn for_each_pidl(
             parent_path,
             origins,
             virtual_folder,
+            generic_icons: RefCell::default(),
         };
         loop {
             let mut child: [*mut ITEMIDLIST; 1] = [std::ptr::null_mut()];
@@ -700,9 +708,80 @@ struct EntryReader<'a> {
     parent_path: String,
     origins: Vec<super::library::Origin>,
     virtual_folder: bool,
+    generic_icons: RefCell<HashMap<Option<OsString>, u32>>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Metadata {
+    size: u64,
+    modified: u64,
+    created: u64,
+    type_name: String,
+    file_attributes: u32,
+    total: u64,
+    free: u64,
 }
 
 impl EntryReader<'_> {
+    fn generic_icon(&self, path: &str) -> u32 {
+        let extension = std::path::Path::new(path)
+            .extension()
+            .map(|extension| extension.to_ascii_lowercase());
+        *self
+            .generic_icons
+            .borrow_mut()
+            .entry(extension)
+            .or_insert_with(|| icons::generic_icon(path))
+    }
+
+    unsafe fn stored_metadata(&self, child: *const ITEMIDLIST) -> Option<Metadata> {
+        if self.virtual_folder {
+            return None;
+        }
+        let mut data = WIN32_FIND_DATAW::default();
+        SHGetDataFromIDListW(
+            &self.folder,
+            child,
+            SHGDFIL_FINDDATA,
+            &mut data as *mut _ as _,
+            std::mem::size_of::<WIN32_FIND_DATAW>() as i32,
+        )
+        .ok()?;
+        let type_name = self
+            .folder
+            .cast::<IShellFolder2>()
+            .ok()?
+            .GetDetailsEx(child, &PKEY_ItemTypeText)
+            .ok()?
+            .to_string();
+        Some(Metadata {
+            size: (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
+            modified: filetime_to_ms(data.ftLastWriteTime),
+            created: filetime_to_ms(data.ftCreationTime),
+            type_name,
+            file_attributes: data.dwFileAttributes,
+            total: 0,
+            free: 0,
+        })
+    }
+
+    unsafe fn item_metadata(&self, child: *const ITEMIDLIST, is_drive: bool) -> Metadata {
+        let Ok(item) = SHCreateItemWithParent::<_, IShellItem2>(None, &self.folder, child) else {
+            return Metadata::default();
+        };
+        let number = |key| item.GetUInt64(key).unwrap_or(0);
+        let time = |key| item.GetFileTime(key).map(filetime_to_ms).unwrap_or(0);
+        Metadata {
+            size: number(&PKEY_Size),
+            modified: time(&PKEY_DateModified),
+            created: time(&PKEY_DateCreated),
+            type_name: string_prop(&item, &PKEY_ItemTypeText),
+            file_attributes: item.GetUInt32(&PKEY_FileAttributes).unwrap_or(0),
+            total: if is_drive { number(&PKEY_Capacity) } else { 0 },
+            free: if is_drive { number(&PKEY_FreeSpace) } else { 0 },
+        }
+    }
+
     unsafe fn read(&self, child: *mut ITEMIDLIST) -> ShellEntry {
         let mut attrs = (SFGAO_FOLDER
             | SFGAO_STREAM
@@ -733,52 +812,26 @@ impl EntryReader<'_> {
         let is_link = has(SFGAO_LINK.0);
 
         let is_drive = path.len() <= 3 && path.ends_with(":\\");
-        let item: Option<IShellItem2> = SHCreateItemWithParent(None, &self.folder, child).ok();
-        let (size, modified, created, type_name, total, free) = match &item {
-            Some(it) => (
-                it.GetUInt64(&PKEY_Size).unwrap_or(0),
-                it.GetFileTime(&PKEY_DateModified)
-                    .map(filetime_to_ms)
-                    .unwrap_or(0),
-                it.GetFileTime(&PKEY_DateCreated)
-                    .map(filetime_to_ms)
-                    .unwrap_or(0),
-                string_prop(it, &PKEY_ItemTypeText),
-                if is_drive {
-                    it.GetUInt64(&PKEY_Capacity).unwrap_or(0)
-                } else {
-                    0
-                },
-                if is_drive {
-                    it.GetUInt64(&PKEY_FreeSpace).unwrap_or(0)
-                } else {
-                    0
-                },
-            ),
-            None => (0, 0, 0, String::new(), 0, 0),
-        };
-
         let is_dir = has(SFGAO_FOLDER.0) && !has(SFGAO_STREAM.0);
-        // Overlay handlers and shortcut targets cost milliseconds per item, so a file system
-        // item's real icon is resolved only once its row is shown.
         let deferred = has(SFGAO_FILESYSTEM.0) && !is_drive;
         let (icon, icon_pending) = if deferred {
             let placeholder = if is_dir {
                 icons::folder_icon()
             } else {
-                icons::generic_icon(&path)
+                self.generic_icon(&path)
             };
             (placeholder, true)
         } else {
             (icons::icon_of(&self.folder, child, abs, is_link), false)
         };
-        let file_attributes = item
-            .as_ref()
-            .and_then(|it| {
-                it.GetUInt32(&windows::Win32::Storage::EnhancedStorage::PKEY_FileAttributes)
-                    .ok()
-            })
-            .unwrap_or(0);
+        let item: Option<IShellItem2> = if self.virtual_folder {
+            SHCreateItemWithParent(None, &self.folder, child).ok()
+        } else {
+            None
+        };
+        let metadata = self
+            .stored_metadata(child)
+            .unwrap_or_else(|| self.item_metadata(child, is_drive));
 
         let entry = ShellEntry {
             folder_size: None,
@@ -798,15 +851,15 @@ impl EntryReader<'_> {
             is_fs: has(SFGAO_FILESYSTEM.0),
             is_link,
             hidden: has(SFGAO_HIDDEN.0) || has(SFGAO_GHOSTED.0),
-            size,
-            modified,
-            created,
-            type_name,
+            size: metadata.size,
+            modified: metadata.modified,
+            created: metadata.created,
+            type_name: metadata.type_name,
             icon,
             icon_pending,
-            file_attributes,
-            total,
-            free,
+            file_attributes: metadata.file_attributes,
+            total: metadata.total,
+            free: metadata.free,
             can_move: has(SFGAO_CANMOVE.0),
             can_copy: has(SFGAO_CANCOPY.0),
             can_rename: has(SFGAO_CANRENAME.0),
@@ -857,6 +910,7 @@ pub fn read_file(path: &str) -> Result<Option<ShellEntry>, String> {
         parent_path,
         origins: Vec::new(),
         virtual_folder: false,
+        generic_icons: RefCell::default(),
     };
     let child = unsafe { windows::Win32::UI::Shell::ILFindLastID(absolute.ptr()) };
     let entry = unsafe { reader.read(child as *mut _) };
@@ -869,6 +923,41 @@ pub fn read_file(path: &str) -> Result<Option<ShellEntry>, String> {
 #[cfg(test)]
 mod native_update_tests {
     use super::*;
+
+    #[test]
+    fn stored_metadata_matches_the_item_properties() {
+        com_init();
+        let root = std::env::temp_dir().join(format!("navi-metadata-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        for name in ["plain", "notes.txt", "photo.PNG"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        for name in ["folder", "plain", "notes.txt", "photo.PNG"] {
+            let path = root.join(name);
+            let absolute = Pidl::parse(path.to_str().unwrap()).unwrap();
+            let parent = absolute.parent().unwrap();
+            let reader = EntryReader {
+                parent: &parent,
+                folder: parent.folder().unwrap(),
+                parent_path: root.to_string_lossy().into_owned(),
+                origins: Vec::new(),
+                virtual_folder: false,
+                generic_icons: RefCell::default(),
+            };
+            let seconds = |metadata: Metadata| Metadata {
+                modified: metadata.modified / 1000,
+                created: metadata.created / 1000,
+                ..metadata
+            };
+            unsafe {
+                let stored = reader.stored_metadata(absolute.last_id()).unwrap();
+                let item = reader.item_metadata(absolute.last_id(), false);
+                assert_eq!(seconds(stored), seconds(item), "{name}");
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn single_entry_refresh_keeps_shell_metadata_without_enumerating_siblings() {
