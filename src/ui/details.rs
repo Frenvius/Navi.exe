@@ -467,17 +467,26 @@ pub fn draw_rows(
         };
         let entry = &folder.entries[folder.order[row]];
         let icon = ready.map_or(entry.icon, |ready| ready.icon);
-        let bitmap = if let Some(image) = ready.and_then(|ready| ready.image.as_ref()) {
-            Some(match assets.images.get(&icon) {
-                Some(bitmap) => bitmap.clone(),
-                None => {
-                    let bitmap = canvas.shared_icon(image)?;
-                    assets.images.insert(icon, bitmap.clone());
-                    bitmap
+        let bitmap = match assets.images.get(&icon) {
+            Some(bitmap) => Some(bitmap.clone()),
+            None => {
+                let image = match ready {
+                    Some(ready) => ready.image.clone(),
+                    None => super::icons::small(icon)
+                        .inspect_err(|error| {
+                            eprintln!("native placeholder icon {}: {error}", entry.path)
+                        })
+                        .ok(),
+                };
+                match image {
+                    Some(image) => {
+                        let bitmap = canvas.shared_icon(&image)?;
+                        assets.images.insert(icon, bitmap.clone());
+                        Some(bitmap)
+                    }
+                    None => None,
                 }
-            })
-        } else {
-            assets.images.get(&icon).cloned()
+            }
         };
         if let Some(bitmap) = bitmap {
             unsafe {

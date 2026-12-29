@@ -991,8 +991,11 @@ impl Job {
                                 send(Update::Rows(epoch, cached));
                             }
                         }
-                        if folder.grid.is_some() && indices.len() > 8 {
-                            let remaining = indices.split_off(8);
+                        if folder.grid.is_none() {
+                            icons.prepare(&folder, &indices);
+                        }
+                        if indices.len() > ROW_BATCH {
+                            let remaining = indices.split_off(ROW_BATCH);
                             queue.push_back(Request::Rows(epoch, remaining));
                         }
                         let (rows, extraction) =
@@ -2497,6 +2500,9 @@ fn ready_rows(
 ) -> Vec<Row> {
     let started = std::time::Instant::now();
     let count = indices.len();
+    if folder.grid.is_none() {
+        icons.prepare(folder, &indices);
+    }
     let keys = folder
         .columns
         .iter()
@@ -2556,6 +2562,59 @@ impl RowIcons {
         self.images.clear();
         self.resolved.clear();
         self.parent = None;
+    }
+
+    fn prepare(&mut self, folder: &Folder, indices: &[usize]) {
+        let mut paths = indices
+            .iter()
+            .filter_map(|&index| folder.order.get(index))
+            .map(|&entry| &folder.entries[entry])
+            .filter(|entry| entry.icon_pending && !self.resolved.contains_key(&entry.path))
+            .map(|entry| entry.path.as_str())
+            .collect::<Vec<_>>()
+            .into_iter();
+        let Some(first) = paths.next() else {
+            return;
+        };
+        self.pending_icon(first);
+        let started = std::time::Instant::now();
+        while started.elapsed() < ICON_SERIAL {
+            let Some(path) = paths.next() else {
+                return;
+            };
+            self.pending_icon(path);
+        }
+        let paths = paths.as_slice();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let resolve = || {
+            shell::com_init();
+            let mut icons = Self::default();
+            while started.elapsed() < ICON_BUDGET {
+                let offset = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(path) = paths.get(offset) else {
+                    break;
+                };
+                icons.pending_icon(path);
+            }
+            icons.resolved
+        };
+        std::thread::scope(|scope| {
+            let workers = (0..paths.len().min(ICON_WORKERS))
+                .filter_map(|worker| {
+                    std::thread::Builder::new()
+                        .name(format!("native-icons-{worker}"))
+                        .spawn_scoped(scope, resolve)
+                        .inspect_err(|error| eprintln!("native icon worker: {error}"))
+                        .ok()
+                })
+                .collect::<Vec<_>>();
+            for worker in workers {
+                match worker.join() {
+                    Ok(resolved) => self.resolved.extend(resolved),
+                    Err(_) => eprintln!("native icon worker panicked"),
+                }
+            }
+        });
     }
 
     fn pending_icon(&mut self, path: &str) -> u32 {
@@ -2834,6 +2893,17 @@ mod tests {
                     },
                 )
                 .unwrap();
+                if mode == 6 {
+                    let width = view.right as usize;
+                    assert!(
+                        pixels
+                            .chunks_exact(3)
+                            .enumerate()
+                            .any(|(at, pixel)| (18..34).contains(&(at % width))
+                                && pixel.iter().any(|&channel| channel > 60)),
+                        "end {end} rendered no placeholder icons"
+                    );
+                }
                 assert!(
                     pixels
                         .chunks_exact(3)
@@ -3375,6 +3445,21 @@ mod tests {
     }
 
     #[test]
+    fn prepared_icons_match_one_by_one_resolution() {
+        use super::*;
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let folder = load(&windows, None).unwrap();
+        let indices = (0..folder.order.len().min(40)).collect::<Vec<_>>();
+        let mut prepared = RowIcons::default();
+        prepared.prepare(&folder, &indices);
+        assert!(!prepared.resolved.is_empty());
+        let mut single = RowIcons::default();
+        for (path, &icon) in &prepared.resolved {
+            assert_eq!(icon, single.pending_icon(path), "{path}");
+        }
+    }
+
+    #[test]
     fn immediate_and_deferred_elevated_icons_match_explorer() {
         use super::*;
         let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
@@ -3571,6 +3656,10 @@ fn load(path: &str, session: Option<crate::app::view::ResolvedView>) -> Result<F
 const SIZE_BATCH: std::time::Duration = std::time::Duration::from_millis(150);
 const SIZE_MARGIN: usize = 16;
 const SIZE_ROWS: usize = 256;
+const ROW_BATCH: usize = 8;
+const ICON_WORKERS: usize = 4;
+const ICON_SERIAL: std::time::Duration = std::time::Duration::from_millis(4);
+const ICON_BUDGET: std::time::Duration = std::time::Duration::from_millis(60);
 
 struct Sizes {
     client: shell::folder_size::Client,
